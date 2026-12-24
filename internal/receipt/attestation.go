@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 
-	attestcrypto "github.com/agent-attest/agent-attest/internal/crypto"
-	"github.com/agent-attest/agent-attest/internal/merkle"
+	attestcrypto "github.com/ghorhh-coder/agent-attest/internal/crypto"
+	"github.com/ghorhh-coder/agent-attest/internal/merkle"
 )
 
 const (

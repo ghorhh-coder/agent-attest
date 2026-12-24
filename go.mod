@@ -1,3 +1,3 @@
-module github.com/agent-attest/agent-attest
+module github.com/ghorhh-coder/agent-attest
 
 go 1.24
