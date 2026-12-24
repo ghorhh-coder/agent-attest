@@ -1,12 +1,11 @@
 package snapshot
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
-	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,7 +17,9 @@ type Options struct {
 }
 
 func HashWorkspace(root string) (string, error) {
-	return Hash(Options{Root: root})
+	// TODO: hashing the whole worktree on every exec is O(repo); incremental
+	// hashing is future work.
+	return Hash(Options{Root: root, IgnoreGit: true})
 }
 
 func Hash(opts Options) (string, error) {
@@ -34,19 +35,83 @@ func Hash(opts Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	entries, err := collect(abs, abs, opts)
+	var entries []string
+	if opts.IgnoreGit {
+		entries, ok, err := collectGit(abs)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return hashEntries(entries), nil
+		}
+	}
+	entries, err = collect(abs, abs)
 	if err != nil {
 		return "", err
 	}
+	return hashEntries(entries), nil
+}
+
+func hashEntries(entries []string) string {
 	h := sha256.New()
 	h.Write([]byte("agent-attest-workspace-v1\x00"))
 	for _, e := range entries {
 		h.Write([]byte(e))
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-func collect(root, dir string, opts Options) ([]string, error) {
+func collectGit(root string) ([]string, bool, error) {
+	cmd := exec.Command("git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false, nil
+	}
+	var entries []string
+	for _, raw := range bytesSplitNUL(out) {
+		rel := filepath.ToSlash(filepath.Clean(raw))
+		if rel == "." || rel == ".git" || rel == ".agent-attest" || strings.HasPrefix(rel, ".agent-attest/") {
+			continue
+		}
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		info, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, true, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		sum, err := hashFile(path)
+		if err != nil {
+			return nil, true, err
+		}
+		entries = append(entries, rel+"\x00"+info.Mode().String()+"\x00"+itoa64(info.Size())+"\x00"+sum+"\n")
+	}
+	sort.Strings(entries)
+	return entries, true, nil
+}
+
+func bytesSplitNUL(data []byte) []string {
+	var out []string
+	start := 0
+	for i, b := range data {
+		if b == 0 {
+			if i > start {
+				out = append(out, string(data[start:i]))
+			}
+			start = i + 1
+		}
+	}
+	if start < len(data) {
+		out = append(out, string(data[start:]))
+	}
+	return out
+}
+
+func collect(root, dir string) ([]string, error) {
 	items, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -54,13 +119,7 @@ func collect(root, dir string, opts Options) ([]string, error) {
 	var out []string
 	for _, item := range items {
 		name := item.Name()
-		if dir == root && name == ".git" {
-			continue
-		}
-		if dir == root && name == ".agent-attest" {
-			continue
-		}
-		if name == ".agent-attest" || name == "session.json" {
+		if name == ".git" || name == ".agent-attest" || name == "session.json" {
 			continue
 		}
 		path := filepath.Join(dir, name)
@@ -69,11 +128,8 @@ func collect(root, dir string, opts Options) ([]string, error) {
 			return nil, err
 		}
 		rel = filepath.ToSlash(rel)
-		if ignored(root, rel, opts.IgnoreGit) {
-			continue
-		}
 		if item.IsDir() {
-			children, err := collect(root, path, opts)
+			children, err := collect(root, path)
 			if err != nil {
 				return nil, err
 			}
@@ -107,51 +163,6 @@ func hashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func ignored(root, rel string, useGitignore bool) bool {
-	if !useGitignore {
-		return false
-	}
-	gitignore := filepath.Join(root, ".gitignore")
-	f, err := os.Open(gitignore)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	patterns := []string{}
-	s := bufio.NewScanner(f)
-	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		patterns = append(patterns, line)
-	}
-	for _, pattern := range patterns {
-		neg := strings.HasPrefix(pattern, "!")
-		if neg {
-			pattern = strings.TrimPrefix(pattern, "!")
-		}
-		pattern = strings.TrimPrefix(pattern, "/")
-		if matchGitignore(pattern, rel) == !neg {
-			return true
-		}
-	}
-	return false
-}
-
-func matchGitignore(pattern, path string) bool {
-	if strings.Contains(pattern, "/") {
-		return path == pattern || strings.HasPrefix(path, strings.TrimSuffix(pattern, "/")+"/")
-	}
-	parts := strings.Split(path, "/")
-	for _, part := range parts {
-		if part == pattern {
-			return true
-		}
-	}
-	return false
-}
-
 func itoa64(n int64) string {
 	if n == 0 {
 		return "0"
@@ -165,5 +176,3 @@ func itoa64(n int64) string {
 	}
 	return string(buf[i:])
 }
-
-var _ fs.FS

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/agent-attest/agent-attest/internal/crypto"
@@ -61,18 +62,75 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: agent-attest <init|exec|seal|verify|inspect|record> ...")
 }
 
+func isGitRepository(root string) bool {
+	out, err := exec.Command("git", "-C", root, "rev-parse", "--is-inside-work-tree").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func splitCSV(value string) []string {
+	if value == "" {
+		return nil
+	}
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 func cmdInit(root string, args []string) {
 	keyPath := ""
+	agentName := ""
+	agentVersion := ""
+	agentModel := ""
+	mcpServers := ""
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--key" && i+1 < len(args) {
-			keyPath = args[i+1]
+		value := func() string {
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("%s requires a value", args[i]))
+			}
 			i++
-			continue
+			return args[i]
 		}
-		fatal(fmt.Errorf("usage: init [--key <path>]"))
+		switch args[i] {
+		case "--key":
+			keyPath = value()
+		case "--agent-name":
+			agentName = value()
+		case "--agent-version":
+			agentVersion = value()
+		case "--model":
+			agentModel = value()
+		case "--mcp-servers":
+			mcpServers = value()
+		default:
+			fatal(fmt.Errorf("usage: init [--key <path>] [--agent-name <name>] [--agent-version <version>] [--model <model>] [--mcp-servers <a,b>]"))
+		}
+	}
+	if !isGitRepository(root) {
+		fatal(fmt.Errorf("agent-attest requires a git repository"))
 	}
 	if keyPath == "" {
 		keyPath = os.Getenv("AGENT_ATTEST_SIGNING_KEY")
+	}
+	agent := receipt.AgentMetadata{
+		Name:       firstNonEmpty(agentName, os.Getenv("AGENT_ATTEST_AGENT_NAME"), receipt.DefaultAgentName),
+		Version:    firstNonEmpty(agentVersion, os.Getenv("AGENT_ATTEST_AGENT_VERSION")),
+		Model:      firstNonEmpty(agentModel, os.Getenv("AGENT_ATTEST_MODEL")),
+		MCPServers: splitCSV(mcpServers),
 	}
 	dir := filepath.Join(root, ".agent-attest")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -112,7 +170,7 @@ func cmdInit(root string, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	s := &receipt.Session{SpecVersion: receipt.SpecVersion, SessionID: fmt.Sprintf("session-%d", time.Now().UnixNano()), StartedAt: time.Now().UTC(), BaseGitCommit: gitCommit(root), InitialFSHash: hash, PrivateKeyPath: sessionKeyPath, Steps: []receipt.ExecutionStep{}}
+	s := &receipt.Session{SpecVersion: receipt.SpecVersion, SessionID: fmt.Sprintf("session-%d", time.Now().UnixNano()), StartedAt: time.Now().UTC(), BaseGitCommit: gitCommit(root), InitialFSHash: hash, PrivateKeyPath: sessionKeyPath, Agent: agent, Steps: []receipt.ExecutionStep{}}
 	if err := receipt.SaveSession(root, s); err != nil {
 		fatal(err)
 	}
@@ -123,7 +181,7 @@ func appendGitignore(root string) {
 	path := filepath.Join(root, ".gitignore")
 	data, _ := os.ReadFile(path)
 	text := string(data)
-	for _, line := range []string{".agent-attest/session.json", ".agent-attest/private.key"} {
+	for _, line := range []string{".agent-attest/session.json", ".agent-attest/session.lock", ".agent-attest/private.key"} {
 		if !containsLine(text, line) {
 			text += line + "\n"
 		}
@@ -154,8 +212,7 @@ func cmdExec(root string, args []string) {
 	if len(args) == 0 || args[0] != "--" {
 		fatal(fmt.Errorf("usage: exec -- command [args...]"))
 	}
-	s, err := receipt.LoadSession(root)
-	if err != nil {
+	if _, err := receipt.LoadSession(root); err != nil {
 		fatal(err)
 	}
 	pre, err := snapshot.HashWorkspace(root)
@@ -165,27 +222,39 @@ func cmdExec(root string, args []string) {
 	start := time.Now().UTC()
 	cmd := exec.Command(args[1], args[2:]...)
 	cmd.Dir = root
-	stdoutDigest, stderrDigest := runCapture(cmd)
+	stdoutDigest, stderrDigest, runErr := runCapture(cmd)
 	end := time.Now().UTC()
 	post, err := snapshot.HashWorkspace(root)
 	if err != nil {
 		fatal(err)
 	}
-	code := cmd.ProcessState.ExitCode()
-	step := receipt.ExecutionStep{SpecVersion: receipt.SpecVersion, StepID: fmt.Sprintf("step-%d", len(s.Steps)+1), Sequence: len(s.Steps) + 1, Kind: receipt.StepCommand, StartedAt: start, EndedAt: end, DurationMS: end.Sub(start).Milliseconds(), PreFSHash: pre, PostFSHash: post, ExitCode: &code, StdoutSHA256: stdoutDigest, StderrSHA256: stderrDigest, Details: json.RawMessage(`{"argv":[]}`)}
-	step.Details, _ = json.Marshal(map[string]any{"argv": args[1:]})
-	leaf, err := receipt.StepLeafHash(step)
-	if err != nil {
-		fatal(err)
+	details := map[string]any{"argv": args[1:]}
+	var exitCode *int
+	if cmd.ProcessState != nil {
+		code := cmd.ProcessState.ExitCode()
+		exitCode = &code
+		if code == -1 {
+			details["signal"] = cmd.ProcessState.String()
+		}
+	} else if runErr != nil {
+		details["error"] = runErr.Error()
 	}
-	step.LeafHash = leaf
+	detailsJSON, _ := json.Marshal(details)
+	step := receipt.ExecutionStep{SpecVersion: receipt.SpecVersion, Kind: receipt.StepCommand, StartedAt: start, EndedAt: end, DurationMS: end.Sub(start).Milliseconds(), PreFSHash: pre, PostFSHash: post, ExitCode: exitCode, StdoutSHA256: stdoutDigest, StderrSHA256: stderrDigest, Details: detailsJSON}
 	if err := receipt.AppendStep(root, step); err != nil {
 		fatal(err)
+	}
+	if cmd.ProcessState == nil {
+		os.Exit(1)
+	}
+	code := cmd.ProcessState.ExitCode()
+	if code < 0 {
+		os.Exit(1)
 	}
 	os.Exit(code)
 }
 
-func runCapture(cmd *exec.Cmd) (string, string) {
+func runCapture(cmd *exec.Cmd) (string, string, error) {
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		fatal(err)
@@ -208,10 +277,7 @@ func runCapture(cmd *exec.Cmd) (string, string) {
 	<-done
 	stdoutR.Close()
 	stderrR.Close()
-	if runErr != nil && cmd.ProcessState == nil {
-		fatal(runErr)
-	}
-	return hex.EncodeToString(sh.Sum(nil)), hex.EncodeToString(eh.Sum(nil))
+	return hex.EncodeToString(sh.Sum(nil)), hex.EncodeToString(eh.Sum(nil)), runErr
 }
 
 func copyStream(r io.Reader, out io.Writer, h hash.Hash) {
@@ -229,22 +295,33 @@ func copyStream(r io.Reader, out io.Writer, h hash.Hash) {
 }
 
 func cmdSeal(root string, args []string) {
-	out := filepath.Join(root, ".agent-attest", "receipt.intoto.jsonl")
+	out := filepath.Join(root, ".agent-attest", "receipt.intoto.json")
 	keyPath := ""
+	agentName := ""
+	agentVersion := ""
+	agentModel := ""
+	mcpServers := ""
 	for i := 0; i < len(args); i++ {
+		value := func() string {
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("%s requires a value", args[i]))
+			}
+			i++
+			return args[i]
+		}
 		switch args[i] {
 		case "--out":
-			if i+1 >= len(args) {
-				fatal(fmt.Errorf("--out requires a path"))
-			}
-			out = args[i+1]
-			i++
+			out = value()
 		case "--key":
-			if i+1 >= len(args) {
-				fatal(fmt.Errorf("--key requires a path"))
-			}
-			keyPath = args[i+1]
-			i++
+			keyPath = value()
+		case "--agent-name":
+			agentName = value()
+		case "--agent-version":
+			agentVersion = value()
+		case "--model":
+			agentModel = value()
+		case "--mcp-servers":
+			mcpServers = value()
 		default:
 			fatal(fmt.Errorf("unknown seal argument %q", args[i]))
 		}
@@ -252,6 +329,9 @@ func cmdSeal(root string, args []string) {
 	s, err := receipt.LoadSession(root)
 	if err != nil {
 		fatal(err)
+	}
+	if len(s.Steps) == 0 {
+		fatal(fmt.Errorf("no steps recorded"))
 	}
 	if keyPath == "" {
 		keyPath = os.Getenv("AGENT_ATTEST_SIGNING_KEY")
@@ -270,6 +350,13 @@ func cmdSeal(root string, args []string) {
 		fatal(err)
 	}
 	publicKey := base64.StdEncoding.EncodeToString(crypto.PublicKeyFromPrivate(privateKey))
+	agent := s.Agent
+	agent.Name = firstNonEmpty(agentName, os.Getenv("AGENT_ATTEST_AGENT_NAME"), agent.Name, receipt.DefaultAgentName)
+	agent.Version = firstNonEmpty(agentVersion, os.Getenv("AGENT_ATTEST_AGENT_VERSION"), agent.Version)
+	agent.Model = firstNonEmpty(agentModel, os.Getenv("AGENT_ATTEST_MODEL"), agent.Model)
+	if mcpServers != "" {
+		agent.MCPServers = splitCSV(mcpServers)
+	}
 	for i := range s.Steps {
 		leaf, err := receipt.StepLeafHash(s.Steps[i])
 		if err != nil {
@@ -289,7 +376,7 @@ func cmdSeal(root string, args []string) {
 	if finalCommit == "" {
 		fatal(fmt.Errorf("cannot seal: repository has no HEAD commit"))
 	}
-	statement := receipt.NewStatement(s.SessionID, s.BaseGitCommit, finalCommit, finalHash, rootHash, s.Steps, publicKey)
+	statement := receipt.NewStatement(s.SessionID, s.BaseGitCommit, finalCommit, finalHash, rootHash, s.Steps, agent, publicKey)
 	envelope, err := receipt.SignStatement(privateKey, statement)
 	if err != nil {
 		fatal(err)
@@ -310,28 +397,54 @@ func cmdSeal(root string, args []string) {
 
 func cmdVerify(root string, args []string) {
 	offline := false
+	checkHead := false
+	keyArg := ""
 	var file string
-	for _, a := range args {
-		if a == "--offline" {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--offline":
 			offline = true
-		} else if file == "" {
-			file = a
+		case "--check-head":
+			checkHead = true
+		case "--key":
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("--key requires a value"))
+			}
+			i++
+			keyArg = args[i]
+		default:
+			if file == "" {
+				file = args[i]
+			}
 		}
 	}
 	if file == "" {
-		file = filepath.Join(root, ".agent-attest", "receipt.intoto.jsonl")
+		file = filepath.Join(root, ".agent-attest", "receipt.intoto.json")
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fatal(err)
 	}
-	statement, err := receipt.VerifyEnvelope(data)
+	var statement *receipt.Statement
+	if keyArg != "" {
+		publicKey, keyErr := loadPublicKeyArg(keyArg)
+		if keyErr != nil {
+			fatal(keyErr)
+		}
+		statement, err = receipt.VerifyEnvelopeWithKey(data, publicKey)
+	} else {
+		statement, err = receipt.VerifyEnvelope(data)
+	}
 	if err != nil {
 		if errors.Is(err, receipt.ErrTamperDetected) {
 			fmt.Println(err)
 		} else {
 			fmt.Println("invalid attestation:", err)
 		}
+		os.Exit(1)
+	}
+	if statement == nil {
+		fmt.Println("invalid attestation: nil statement")
 		os.Exit(1)
 	}
 	if !offline {
@@ -349,11 +462,26 @@ func cmdVerify(root string, args []string) {
 			os.Exit(1)
 		}
 	}
+	if checkHead {
+		expected, _ := receipt.SubjectDigest(statement, receipt.SubjectGit, receipt.DigestSHA1)
+		current := gitCommit(root)
+		if current != expected {
+			fmt.Printf("warning: HEAD commit %s does not match attested commit %s\n", current, expected)
+		}
+	}
 	fmt.Printf("verified: %d steps, merkle_root=%s\n", statement.Predicate.StepCount, statement.Predicate.MerkleRoot)
 }
 
+func loadPublicKeyArg(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if data, err := os.ReadFile(trimmed); err == nil {
+		return strings.TrimSpace(string(data)), nil
+	}
+	return trimmed, nil
+}
+
 func cmdInspect(root string, args []string) {
-	file := filepath.Join(root, ".agent-attest", "receipt.intoto.jsonl")
+	file := filepath.Join(root, ".agent-attest", "receipt.intoto.json")
 	if len(args) > 0 {
 		file = args[0]
 	}
@@ -361,7 +489,7 @@ func cmdInspect(root string, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	statement, err := receipt.ParseEnvelope(data)
+	statement, err := receipt.VerifyEnvelope(data)
 	if err != nil {
 		fatal(err)
 	}
@@ -405,18 +533,11 @@ func cmdRecord(root string, args []string) {
 	if kind == "" {
 		fatal(fmt.Errorf("kind required"))
 	}
-	s, err := receipt.LoadSession(root)
-	if err != nil {
-		fatal(err)
+	if !json.Valid([]byte(details)) {
+		fatal(fmt.Errorf("details must be valid JSON"))
 	}
 	start := time.Now().UTC()
-	end := start
-	step := receipt.ExecutionStep{SpecVersion: receipt.SpecVersion, StepID: fmt.Sprintf("step-%d", len(s.Steps)+1), Sequence: len(s.Steps) + 1, Kind: kind, StartedAt: start, EndedAt: end, DurationMS: 0, Details: json.RawMessage(details)}
-	leaf, err := receipt.StepLeafHash(step)
-	if err != nil {
-		fatal(err)
-	}
-	step.LeafHash = leaf
+	step := receipt.ExecutionStep{SpecVersion: receipt.SpecVersion, Kind: kind, StartedAt: start, EndedAt: start, DurationMS: 0, Details: json.RawMessage(details)}
 	if err := receipt.AppendStep(root, step); err != nil {
 		fatal(err)
 	}

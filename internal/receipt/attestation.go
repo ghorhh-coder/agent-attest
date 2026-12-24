@@ -14,16 +14,17 @@ import (
 )
 
 const (
-	PayloadType      = "application/vnd.in-toto+json"
-	StatementType    = "https://in-toto.io/Statement/v1"
-	PredicateType    = "https://agent-attest.dev/execution-receipt/v0.1"
-	AgentName        = "agent-attest"
-	AgentVersion     = "0.1.0"
-	SubjectGit       = "git-commit"
-	SubjectTree      = "workspace-tree"
-	DigestSHA1       = "sha1"
-	DigestSHA256     = "sha256"
-	SigningAlgorithm = "Ed25519"
+	PayloadType       = "application/vnd.in-toto+json"
+	StatementType     = "https://in-toto.io/Statement/v1"
+	PredicateType     = "https://agent-attest.dev/execution-receipt/v0.1"
+	AttestToolName    = "agent-attest"
+	AttestToolVersion = "0.1.0"
+	DefaultAgentName  = "unknown"
+	SubjectGit        = "git-commit"
+	SubjectTree       = "workspace-tree"
+	DigestSHA1        = "sha1"
+	DigestSHA256      = "sha256"
+	SigningAlgorithm  = "Ed25519"
 )
 
 var (
@@ -32,9 +33,17 @@ var (
 	ErrTamperDetected   = errors.New("tamper detected")
 )
 
-type Agent struct {
+type ObservedAgent struct {
 	Name    string `json:"name"`
-	Version string `json:"version"`
+	Version string `json:"version,omitempty"`
+}
+
+type AgentIdentity struct {
+	AttestTool    string        `json:"attest_tool"`
+	AttestVersion string        `json:"attest_version"`
+	ObservedAgent ObservedAgent `json:"observed_agent"`
+	Model         string        `json:"model,omitempty"`
+	MCPServers    []string      `json:"mcp_servers,omitempty"`
 }
 
 type Signer struct {
@@ -43,7 +52,7 @@ type Signer struct {
 }
 
 type Predicate struct {
-	Agent         Agent           `json:"agent"`
+	Agent         AgentIdentity   `json:"agent"`
 	SessionID     string          `json:"session_id"`
 	BaseGitCommit string          `json:"base_git_commit"`
 	MerkleRoot    string          `json:"merkle_root"`
@@ -75,7 +84,11 @@ type Envelope struct {
 	Signatures  []Signature `json:"signatures"`
 }
 
-func NewStatement(sessionID, baseGitCommit, finalGitCommit, finalFSHash, merkleRoot string, steps []ExecutionStep, publicKey string) *Statement {
+func NewStatement(sessionID, baseGitCommit, finalGitCommit, finalFSHash, merkleRoot string, steps []ExecutionStep, agent AgentMetadata, publicKey string) *Statement {
+	if agent.Name == "" {
+		agent.Name = DefaultAgentName
+	}
+	mcpServers := append([]string(nil), agent.MCPServers...)
 	return &Statement{
 		Type: StatementType,
 		Subject: []Subject{
@@ -84,7 +97,13 @@ func NewStatement(sessionID, baseGitCommit, finalGitCommit, finalFSHash, merkleR
 		},
 		PredicateType: PredicateType,
 		Predicate: Predicate{
-			Agent:         Agent{Name: AgentName, Version: AgentVersion},
+			Agent: AgentIdentity{
+				AttestTool:    AttestToolName,
+				AttestVersion: AttestToolVersion,
+				ObservedAgent: ObservedAgent{Name: agent.Name, Version: agent.Version},
+				Model:         agent.Model,
+				MCPServers:    mcpServers,
+			},
 			SessionID:     sessionID,
 			BaseGitCommit: baseGitCommit,
 			MerkleRoot:    merkleRoot,
@@ -107,7 +126,7 @@ func MerkleRootForSteps(steps []ExecutionStep) (string, error) {
 		}
 		leaves = append(leaves, leaf)
 	}
-	root, _, err := merkle.Build(leaves)
+	root, err := merkle.Build(leaves)
 	return root, err
 }
 
@@ -147,22 +166,8 @@ func DecodeEnvelope(data []byte) (*Envelope, []byte, error) {
 	if len(trimmed) == 0 {
 		return nil, nil, ErrInvalidEnvelope
 	}
-	lines := bytes.Split(trimmed, []byte("\n"))
-	count := 0
-	var line []byte
-	for _, candidate := range lines {
-		candidate = bytes.TrimSpace(candidate)
-		if len(candidate) == 0 {
-			continue
-		}
-		count++
-		line = candidate
-	}
-	if count != 1 {
-		return nil, nil, fmt.Errorf("%w: expected exactly one envelope", ErrInvalidEnvelope)
-	}
 	var envelope Envelope
-	if err := json.Unmarshal(line, &envelope); err != nil {
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
 	}
 	if envelope.PayloadType != PayloadType || envelope.Payload == "" || len(envelope.Signatures) != 1 {
@@ -192,6 +197,10 @@ func ParseEnvelope(data []byte) (*Statement, error) {
 }
 
 func VerifyEnvelope(data []byte) (*Statement, error) {
+	return VerifyEnvelopeWithKey(data, "")
+}
+
+func VerifyEnvelopeWithKey(data []byte, publicKey string) (*Statement, error) {
 	envelope, payload, err := DecodeEnvelope(data)
 	if err != nil {
 		return nil, err
@@ -200,7 +209,7 @@ func VerifyEnvelope(data []byte) (*Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := VerifyStatementSignature(envelope, payload, statement); err != nil {
+	if err := VerifyStatementSignature(envelope, payload, statement, publicKey); err != nil {
 		return nil, err
 	}
 	if err := ValidateStatement(statement); err != nil {
@@ -209,15 +218,27 @@ func VerifyEnvelope(data []byte) (*Statement, error) {
 	return statement, nil
 }
 
-func VerifyStatementSignature(envelope *Envelope, payload []byte, statement *Statement) error {
+func VerifyStatementSignature(envelope *Envelope, payload []byte, statement *Statement, expectedPublicKey string) error {
 	if statement.Predicate.Signer.Algorithm != SigningAlgorithm || statement.Predicate.Signer.PublicKey == "" {
 		return fmt.Errorf("%w: missing Ed25519 signer", ErrInvalidStatement)
+	}
+	verifyKey := statement.Predicate.Signer.PublicKey
+	if expectedPublicKey != "" {
+		expected, err := attestcrypto.DecodePublicKey(expectedPublicKey)
+		if err != nil {
+			return fmt.Errorf("%w: invalid verification key: %v", ErrInvalidEnvelope, err)
+		}
+		embedded, err := attestcrypto.DecodePublicKey(statement.Predicate.Signer.PublicKey)
+		if err != nil || !bytes.Equal(expected, embedded) {
+			return fmt.Errorf("%w: signer public key does not match --key", ErrTamperDetected)
+		}
+		verifyKey = expectedPublicKey
 	}
 	signature, err := base64.StdEncoding.DecodeString(envelope.Signatures[0].Sig)
 	if err != nil || len(signature) != ed25519.SignatureSize {
 		return fmt.Errorf("%w: invalid signature encoding", ErrTamperDetected)
 	}
-	if err := attestcrypto.Verify(statement.Predicate.Signer.PublicKey, PAE(envelope.PayloadType, payload), signature); err != nil {
+	if err := attestcrypto.Verify(verifyKey, PAE(envelope.PayloadType, payload), signature); err != nil {
 		return fmt.Errorf("%w: %v", ErrTamperDetected, err)
 	}
 	return nil
@@ -227,7 +248,7 @@ func ValidateStatement(statement *Statement) error {
 	if statement.Type != StatementType || statement.PredicateType != PredicateType {
 		return fmt.Errorf("%w: unexpected statement type", ErrInvalidStatement)
 	}
-	if statement.Predicate.Agent.Name != AgentName || statement.Predicate.Agent.Version == "" || statement.Predicate.SessionID == "" {
+	if statement.Predicate.Agent.AttestTool != AttestToolName || statement.Predicate.Agent.AttestVersion == "" || statement.Predicate.Agent.ObservedAgent.Name == "" || statement.Predicate.SessionID == "" {
 		return fmt.Errorf("%w: invalid predicate metadata", ErrInvalidStatement)
 	}
 	if statement.Predicate.StepCount != len(statement.Predicate.Steps) {
@@ -276,6 +297,9 @@ func isHexDigest(value string, length int) bool {
 }
 
 func SubjectDigest(statement *Statement, name, algorithm string) (string, bool) {
+	if statement == nil {
+		return "", false
+	}
 	for _, subject := range statement.Subject {
 		if subject.Name == name {
 			value, ok := subject.Digest[algorithm]

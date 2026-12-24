@@ -60,6 +60,7 @@ func testStatement(t *testing.T, publicKey string) *Statement {
 		strings.Repeat("3", 64),
 		"",
 		nil,
+		AgentMetadata{Name: "Test Agent", Version: "1.0", Model: "test-model", MCPServers: []string{"filesystem", "bash"}},
 		publicKey,
 	)
 }
@@ -85,6 +86,9 @@ func TestDSSEEnvelopeRoundTrip(t *testing.T) {
 	}
 	if verified.Predicate.SessionID != "session-test" || verified.Predicate.MerkleRoot != "" {
 		t.Fatalf("unexpected verified statement: %+v", verified.Predicate)
+	}
+	if verified.Predicate.Agent.ObservedAgent.Name != "Test Agent" || verified.Predicate.Agent.Model != "test-model" || len(verified.Predicate.Agent.MCPServers) != 2 {
+		t.Fatalf("unexpected agent identity: %+v", verified.Predicate.Agent)
 	}
 }
 
@@ -147,5 +151,30 @@ func TestDSSEPayloadTamperDetection(t *testing.T) {
 	}
 	if _, err := VerifyEnvelope(data); err == nil {
 		t.Fatal("expected payload tampering to fail verification")
+	}
+}
+
+func TestVerifyEnvelopeWithKey(t *testing.T) {
+	kp, err := attestcrypto.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := attestcrypto.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := SignStatement(kp.Private, testStatement(t, kp.PublicKeyString()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := MarshalEnvelope(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyEnvelopeWithKey(data, kp.PublicKeyString()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyEnvelopeWithKey(data, other.PublicKeyString()); err == nil {
+		t.Fatal("expected wrong verification key to fail")
 	}
 }
