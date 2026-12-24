@@ -8,6 +8,10 @@ updates:
     directory: /packages/mcp-proxy
     schedule:
       interval: weekly
+    ignore:
+      # TypeScript 7 (native compiler) changes type resolution; revisit once stable
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
