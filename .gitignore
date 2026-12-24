@@ -1,0 +1,6 @@
+/agent-attest
+/agent-attest.exe
+packages/mcp-proxy/node_modules/
+packages/mcp-proxy/dist/
+.agent-attest/session.json
+.agent-attest/private.key

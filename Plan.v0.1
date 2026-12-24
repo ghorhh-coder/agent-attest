@@ -1,0 +1,76 @@
+Build the v0.1 MVP of `agent-attest` — a Cryptographic Proof-of-Execution engine and MCP proxy for autonomous coding agents.
+
+### 1. Problem & Core Objective
+When coding agents (Claude Code, Cursor, Devin) execute shell commands, edit files, and run test suites, maintainers and enterprises have no cryptographic proof that the agent actually executed the tests, did not tamper with assertions, and did not leak secrets.
+`agent-attest` solves this by intercepting every command/tool execution, computing pre- and post-execution filesystem SHA-256 hashes, building a deterministic Merkle tree of all execution steps, and signing a tamper-evident JSON receipt using an ephemeral Ed25519 keypair.
+
+### 2. Tech Stack & Architecture
+Build a clean monorepo with two core components and zero external heavy dependencies:
+- **Core CLI & Cryptographic Engine (`Go 1.24+`, standard library only):** Fast, single-binary CLI (`cmd/agent-attest`) handling process execution, filesystem state hashing, Merkle tree construction, and Ed25519 receipt signing/verification.
+- **MCP Transparent Proxy (`TypeScript / Node.js 22+`):** A stdio/JSON-RPC MCP proxy (`packages/mcp-proxy`) that wraps any downstream MCP server (`filesystem`, `bash`, `git`), records every `tools/call` request + response, and feeds them into the `agent-attest` session ledger.
+
+### 3. Exact Repository Structure to Create
+```text
+agent-attest/
+├── go.mod
+├── cmd/
+│   └── agent-attest/
+│       └── main.go              # CLI commands: `init`, `exec`, `seal`, `verify`, `inspect`
+├── internal/
+│   ├── crypto/
+│   │   ├── keys.go              # Ephemeral Ed25519 keypair generation, PEM/JWK export, signing & verification
+│   │   └── keys_test.go
+│   ├── merkle/
+│   │   ├── tree.go              # Deterministic SHA-256 Merkle tree (domain-separated leaf/node prefixes 0x00/0x01)
+│   │   └── tree_test.go
+│   ├── snapshot/
+│   │   ├── fs.go                # Fast deterministic workspace SHA-256 tree hash (respecting .gitignore and .agent-attest/)
+│   │   └── fs_test.go
+│   └── receipt/
+│       ├── schema.go            # Canonical JSON receipt structs, session state persistence (.agent-attest/session.json)
+│       └── receipt_test.go
+├── packages/
+│   └── mcp-proxy/
+│       ├── package.json         # Zero-dependency or minimal @modelcontextprotocol/sdk stdio proxy
+│       ├── tsconfig.json
+│       └── src/
+│           └── index.ts         # Intercepts MCP `tools/call`, logs arguments/results, invokes `agent-attest` step recorder
+├── spec/
+│   └── RECEIPT-SPEC.md          # Formal specification of the Receipt v0.1 format, Merkle construction, and threat model
+└── README.md                    # Clear architecture diagram, quickstart, CLI reference, and security guarantees
+```
+
+### 4. Exact Functional Requirements
+
+#### A. Go CLI (`cmd/agent-attest`)
+1. `agent-attest init`:
+   - Creates `.agent-attest/` in the current Git repository (and appends `.agent-attest/session.json` and `.agent-attest/private.key` to `.gitignore` while keeping `.agent-attest/receipt.json` committable).
+   - Generates an ephemeral **Ed25519** keypair, records the starting `git rev-parse HEAD` commit hash, and computes the initial `workspace_root_hash`.
+2. `agent-attest exec -- <command> [args...]`:
+   - Computes `pre_fs_hash` of the workspace.
+   - Executes `<command> [args...]` while streaming `stdout` and `stderr` in real time to the terminal AND capturing their SHA-256 digests, exit code, start/end UTC timestamps, and duration.
+   - Computes `post_fs_hash` of the workspace.
+   - Appends a canonical `ExecutionStep` leaf to `.agent-attest/session.json` and exits with the exact exit code of the wrapped command.
+3. `agent-attest seal [--out .agent-attest/receipt.json]`:
+   - Builds a binary SHA-256 Merkle tree over all recorded `ExecutionStep` entries using RFC 6962-style domain separation (`0x00` prefix for leaves, `0x01` prefix for internal nodes).
+   - Produces a canonical JSON `AttestationReceipt` containing: `spec_version`, `session_id`, `base_git_commit`, `final_git_commit`, `initial_fs_hash`, `final_fs_hash`, `step_count`, `merkle_root`, `steps[]`, `public_key` (hex/base64), and `signature` (Ed25519 signature over the canonical payload excluding `signature`).
+4. `agent-attest verify <receipt.json>`:
+   - Recomputes every leaf hash and the `merkle_root` from `steps[]`, verifies it matches `receipt.merkle_root`, verifies the Ed25519 `signature` against `receipt.public_key`, and checks that `final_fs_hash` matches the current workspace (unless `--offline` is passed).
+   - Exits `0` with a clear verification summary if valid, or exits `1` identifying the exact tampered step or invalid signature if modified.
+5. `agent-attest inspect <receipt.json>`:
+   - Prints a clean human-readable audit table of every command run, exit code, duration, and whether files changed (`pre_fs_hash != post_fs_hash`).
+
+#### B. TypeScript MCP Proxy (`packages/mcp-proxy`)
+- Acts as a transparent stdio proxy: `node dist/index.js -- <downstream-mcp-cmd> [args...]`.
+- Forwards all JSON-RPC messages between the MCP client (e.g., Claude Code / Cursor) and the downstream MCP server.
+- Intercepts every `tools/call` request and its corresponding JSON-RPC response, hashes the tool name, canonical arguments, and result, and records the step into the active `agent-attest` session so MCP tool invocations are cryptographically bound into the same Merkle tree.
+
+### 5. Verification & Definition of Done (Must Complete Before Finishing)
+1. Write comprehensive Go unit tests (`go test -race ./...`) covering:
+   - Ed25519 signing and tamper detection (modifying a single byte in stdout, exit code, or timestamp must fail `verify`).
+   - Merkle tree construction for 0, 1, 2, 3, and 10 leaves (odd and even leaf counts).
+   - Deterministic filesystem hashing (ignoring `.git` and `.agent-attest/session.json`).
+2. Build the Go binary and TypeScript MCP proxy cleanly with zero warnings/errors.
+3. Run an end-to-end integration test in the terminal:
+   - Initialize a test git repo -> run `agent-attest init` -> run `agent-attest exec -- go test ./...` -> run `agent-attest seal` -> run `agent-attest verify .agent-attest/receipt.json` (confirm exit 0) -> manually tamper with one character in `receipt.json` -> run `agent-attest verify` (confirm exit 1 with tamper alert).
+4. Commit everything cleanly to the repository with clear commit messages.
