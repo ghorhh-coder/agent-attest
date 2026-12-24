@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/agent-attest/agent-attest/internal/crypto"
-	"github.com/agent-attest/agent-attest/internal/merkle"
 	"github.com/agent-attest/agent-attest/internal/receipt"
 	"github.com/agent-attest/agent-attest/internal/snapshot"
 )
@@ -30,7 +30,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "init":
-		cmdInit(root)
+		cmdInit(root, os.Args[2:])
 	case "exec":
 		cmdExec(root, os.Args[2:])
 	case "seal":
@@ -61,32 +61,62 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: agent-attest <init|exec|seal|verify|inspect|record> ...")
 }
 
-func cmdInit(root string) {
+func cmdInit(root string, args []string) {
+	keyPath := ""
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--key" && i+1 < len(args) {
+			keyPath = args[i+1]
+			i++
+			continue
+		}
+		fatal(fmt.Errorf("usage: init [--key <path>]"))
+	}
+	if keyPath == "" {
+		keyPath = os.Getenv("AGENT_ATTEST_SIGNING_KEY")
+	}
 	dir := filepath.Join(root, ".agent-attest")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		fatal(err)
 	}
 	appendGitignore(root)
-	keyPath := filepath.Join(dir, "private.key")
-	if _, err := os.Stat(keyPath); err == nil {
+	if _, err := os.Stat(receipt.SessionPath(root)); err == nil {
 		fatal(fmt.Errorf("session already initialized"))
 	}
-	kp, err := crypto.Generate()
-	if err != nil {
-		fatal(err)
-	}
-	if err := crypto.SavePrivateKey(keyPath, kp.Private); err != nil {
-		fatal(err)
+	var publicKey string
+	sessionKeyPath := filepath.Join(dir, "private.key")
+	if keyPath != "" {
+		abs, err := filepath.Abs(keyPath)
+		if err != nil {
+			fatal(err)
+		}
+		privateKey, err := crypto.LoadPrivateKey(abs)
+		if err != nil {
+			fatal(err)
+		}
+		publicKey = base64.StdEncoding.EncodeToString(crypto.PublicKeyFromPrivate(privateKey))
+		sessionKeyPath = abs
+	} else {
+		if _, err := os.Stat(sessionKeyPath); err == nil {
+			fatal(fmt.Errorf("signing key already exists"))
+		}
+		kp, err := crypto.Generate()
+		if err != nil {
+			fatal(err)
+		}
+		if err := crypto.SavePrivateKey(sessionKeyPath, kp.Private); err != nil {
+			fatal(err)
+		}
+		publicKey = kp.PublicKeyString()
 	}
 	hash, err := snapshot.HashWorkspace(root)
 	if err != nil {
 		fatal(err)
 	}
-	s := &receipt.Session{SpecVersion: receipt.SpecVersion, SessionID: fmt.Sprintf("session-%d", time.Now().UnixNano()), StartedAt: time.Now().UTC(), BaseGitCommit: gitCommit(root), InitialFSHash: hash, PrivateKeyPath: keyPath, Steps: []receipt.ExecutionStep{}}
+	s := &receipt.Session{SpecVersion: receipt.SpecVersion, SessionID: fmt.Sprintf("session-%d", time.Now().UnixNano()), StartedAt: time.Now().UTC(), BaseGitCommit: gitCommit(root), InitialFSHash: hash, PrivateKeyPath: sessionKeyPath, Steps: []receipt.ExecutionStep{}}
 	if err := receipt.SaveSession(root, s); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("initialized session %s\npublic_key=%s\n", s.SessionID, kp.PublicKeyString())
+	fmt.Printf("initialized session %s\npublic_key=%s\n", s.SessionID, publicKey)
 }
 
 func appendGitignore(root string) {
@@ -199,31 +229,55 @@ func copyStream(r io.Reader, out io.Writer, h hash.Hash) {
 }
 
 func cmdSeal(root string, args []string) {
-	out := filepath.Join(root, ".agent-attest", "receipt.json")
+	out := filepath.Join(root, ".agent-attest", "receipt.intoto.jsonl")
+	keyPath := ""
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--out" && i+1 < len(args) {
+		switch args[i] {
+		case "--out":
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("--out requires a path"))
+			}
 			out = args[i+1]
+			i++
+		case "--key":
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("--key requires a path"))
+			}
+			keyPath = args[i+1]
+			i++
+		default:
+			fatal(fmt.Errorf("unknown seal argument %q", args[i]))
 		}
 	}
 	s, err := receipt.LoadSession(root)
 	if err != nil {
 		fatal(err)
 	}
-	priv, err := crypto.LoadPrivateKey(s.PrivateKeyPath)
+	if keyPath == "" {
+		keyPath = os.Getenv("AGENT_ATTEST_SIGNING_KEY")
+	}
+	if keyPath == "" {
+		keyPath = s.PrivateKeyPath
+	} else if !filepath.IsAbs(keyPath) {
+		abs, err := filepath.Abs(keyPath)
+		if err != nil {
+			fatal(err)
+		}
+		keyPath = abs
+	}
+	privateKey, err := crypto.LoadPrivateKey(keyPath)
 	if err != nil {
 		fatal(err)
 	}
-	pub := crypto.PublicKeyFromPrivate(priv)
-	leaves := make([]string, 0, len(s.Steps))
+	publicKey := base64.StdEncoding.EncodeToString(crypto.PublicKeyFromPrivate(privateKey))
 	for i := range s.Steps {
 		leaf, err := receipt.StepLeafHash(s.Steps[i])
 		if err != nil {
 			fatal(err)
 		}
-		leaves = append(leaves, leaf)
 		s.Steps[i].LeafHash = leaf
 	}
-	rootHash, _, err := merkleBuild(leaves)
+	rootHash, err := receipt.MerkleRootForSteps(s.Steps)
 	if err != nil {
 		fatal(err)
 	}
@@ -231,17 +285,20 @@ func cmdSeal(root string, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	r := receipt.Receipt{SpecVersion: receipt.SpecVersion, SessionID: s.SessionID, BaseGitCommit: s.BaseGitCommit, FinalGitCommit: gitCommit(root), InitialFSHash: s.InitialFSHash, FinalFSHash: finalHash, StepCount: len(s.Steps), MerkleRoot: rootHash, Steps: s.Steps, PublicKey: base64.StdEncoding.EncodeToString(pub), Signature: ""}
-	payload, err := r.Payload()
+	finalCommit := gitCommit(root)
+	if finalCommit == "" {
+		fatal(fmt.Errorf("cannot seal: repository has no HEAD commit"))
+	}
+	statement := receipt.NewStatement(s.SessionID, s.BaseGitCommit, finalCommit, finalHash, rootHash, s.Steps, publicKey)
+	envelope, err := receipt.SignStatement(privateKey, statement)
 	if err != nil {
 		fatal(err)
 	}
-	sig := crypto.Sign(priv, payload)
-	r.Signature = base64.StdEncoding.EncodeToString(sig)
-	data, err := receipt.CanonicalJSON(r)
+	data, err := receipt.MarshalEnvelope(envelope)
 	if err != nil {
 		fatal(err)
 	}
+	data = append(data, '\n')
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		fatal(err)
 	}
@@ -250,14 +307,6 @@ func cmdSeal(root string, args []string) {
 	}
 	fmt.Println("sealed", out)
 }
-
-func merkleBuild(leaves []string) (string, []string, error) {
-	if len(leaves) == 0 {
-		return "", nil, nil
-	}
-	return buildMerkle(leaves)
-}
-func buildMerkle(leaves []string) (string, []string, error) { return merkle.Build(leaves) }
 
 func cmdVerify(root string, args []string) {
 	offline := false
@@ -270,63 +319,41 @@ func cmdVerify(root string, args []string) {
 		}
 	}
 	if file == "" {
-		file = filepath.Join(root, ".agent-attest", "receipt.json")
+		file = filepath.Join(root, ".agent-attest", "receipt.intoto.jsonl")
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		fatal(err)
 	}
-	var r receipt.Receipt
-	if err := json.Unmarshal(data, &r); err != nil {
-		fatal(err)
-	}
-	leaves := make([]string, 0, len(r.Steps))
-	for i, step := range r.Steps {
-		if err := receipt.ValidateStep(step); err != nil {
-			fmt.Println("invalid step", i+1, err)
-			os.Exit(1)
+	statement, err := receipt.VerifyEnvelope(data)
+	if err != nil {
+		if errors.Is(err, receipt.ErrTamperDetected) {
+			fmt.Println(err)
+		} else {
+			fmt.Println("invalid attestation:", err)
 		}
-		leaf, err := receipt.StepLeafHash(step)
-		if err != nil {
-			fatal(err)
-		}
-		leaves = append(leaves, leaf)
-	}
-	rootHash, _, err := merkle.Build(leaves)
-	if err != nil {
-		rootHash = ""
-	}
-	if rootHash != r.MerkleRoot {
-		fmt.Println("tamper detected: merkle root mismatch")
-		os.Exit(1)
-	}
-	payload, err := r.Payload()
-	if err != nil {
-		fatal(err)
-	}
-	sig, err := base64.StdEncoding.DecodeString(r.Signature)
-	if err != nil {
-		fatal(err)
-	}
-	if err := crypto.Verify(r.PublicKey, payload, sig); err != nil {
-		fmt.Println("tamper detected: invalid signature")
 		os.Exit(1)
 	}
 	if !offline {
-		h, err := snapshot.HashWorkspace(root)
+		expected, ok := receipt.SubjectDigest(statement, receipt.SubjectTree, receipt.DigestSHA256)
+		if !ok {
+			fmt.Println("tamper detected: missing workspace-tree subject")
+			os.Exit(1)
+		}
+		current, err := snapshot.HashWorkspace(root)
 		if err != nil {
 			fatal(err)
 		}
-		if h != r.FinalFSHash {
+		if current != expected {
 			fmt.Println("tamper detected: workspace hash mismatch")
 			os.Exit(1)
 		}
 	}
-	fmt.Printf("verified: %d steps, merkle_root=%s\n", r.StepCount, r.MerkleRoot)
+	fmt.Printf("verified: %d steps, merkle_root=%s\n", statement.Predicate.StepCount, statement.Predicate.MerkleRoot)
 }
 
 func cmdInspect(root string, args []string) {
-	file := filepath.Join(root, ".agent-attest", "receipt.json")
+	file := filepath.Join(root, ".agent-attest", "receipt.intoto.jsonl")
 	if len(args) > 0 {
 		file = args[0]
 	}
@@ -334,12 +361,12 @@ func cmdInspect(root string, args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	var r receipt.Receipt
-	if err := json.Unmarshal(data, &r); err != nil {
+	statement, err := receipt.ParseEnvelope(data)
+	if err != nil {
 		fatal(err)
 	}
 	fmt.Printf("%-4s %-10s %-8s %-10s %s\n", "SEQ", "KIND", "EXIT", "DURATION", "DETAIL")
-	for _, s := range r.Steps {
+	for _, s := range statement.Predicate.Steps {
 		detail := ""
 		if s.Kind == receipt.StepCommand {
 			var d struct {

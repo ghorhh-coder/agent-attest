@@ -46,20 +46,6 @@ type ExecutionStep struct {
 	LeafHash     string          `json:"leaf_hash,omitempty"`
 }
 
-type Receipt struct {
-	SpecVersion    string          `json:"spec_version"`
-	SessionID      string          `json:"session_id"`
-	BaseGitCommit  string          `json:"base_git_commit"`
-	FinalGitCommit string          `json:"final_git_commit"`
-	InitialFSHash  string          `json:"initial_fs_hash"`
-	FinalFSHash    string          `json:"final_fs_hash"`
-	StepCount      int             `json:"step_count"`
-	MerkleRoot     string          `json:"merkle_root"`
-	Steps          []ExecutionStep `json:"steps"`
-	PublicKey      string          `json:"public_key"`
-	Signature      string          `json:"signature"`
-}
-
 func CanonicalJSON(v any) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -125,11 +111,6 @@ func StepLeafHash(step ExecutionStep) (string, error) {
 	}
 	sum := sha256.Sum256(append([]byte{0x00}, canonical...))
 	return hex.EncodeToString(sum[:]), nil
-}
-
-func (r Receipt) Payload() ([]byte, error) {
-	r.Signature = ""
-	return CanonicalJSON(r)
 }
 
 func ValidateStep(step ExecutionStep) error {
