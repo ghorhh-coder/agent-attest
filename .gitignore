@@ -3,4 +3,5 @@
 packages/mcp-proxy/node_modules/
 packages/mcp-proxy/dist/
 .agent-attest/session.json
+.agent-attest/session.lock
 .agent-attest/private.key
