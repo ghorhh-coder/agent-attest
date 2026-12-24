@@ -1,5 +1,9 @@
 # agent-attest
 
+[![CI](https://github.com/ghorhh-coder/agent-attest/actions/workflows/ci.yml/badge.svg)](https://github.com/ghorhh-coder/agent-attest/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 `agent-attest` is an open-source in-toto/DSSE provenance bridge for coding-agent execution. It records commands run through `agent-attest exec` and MCP `tools/call` requests routed through the bundled proxy, binds them into a deterministic Merkle tree, and seals the session as an in-toto v1 Statement inside a DSSE v1.0 envelope.
 
 It complements tools such as `gh attestation` and `cosign` by producing verifiable execution provenance for agent sessions; it does not replace artifact signing, SBOM generation, or policy enforcement.
@@ -48,6 +52,22 @@ go build -o agent-attest ./cmd/agent-attest
 ```
 
 Use `verify --offline receipt.intoto.json` to skip the current-workspace filesystem comparison, and `verify --check-head` to warn when `HEAD` differs from the attested commit.
+
+## Building from source
+
+```sh
+git clone https://github.com/ghorhh-coder/agent-attest.git
+cd agent-attest
+go build -o agent-attest ./cmd/agent-attest
+```
+
+The MCP proxy is built separately:
+
+```sh
+cd packages/mcp-proxy
+npm ci
+npm run build
+```
 
 ## Signing keys
 

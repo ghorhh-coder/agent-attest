@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-attest/agent-attest/internal/crypto"
-	"github.com/agent-attest/agent-attest/internal/receipt"
-	"github.com/agent-attest/agent-attest/internal/snapshot"
+	"github.com/ghorhh-coder/agent-attest/internal/crypto"
+	"github.com/ghorhh-coder/agent-attest/internal/receipt"
+	"github.com/ghorhh-coder/agent-attest/internal/snapshot"
 )
 
 func main() {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	attestcrypto "github.com/agent-attest/agent-attest/internal/crypto"
+	attestcrypto "github.com/ghorhh-coder/agent-attest/internal/crypto"
 )
 
 func TestCanonicalJSONSortsKeys(t *testing.T) {
