@@ -19,6 +19,13 @@ const (
 
 var ErrInvalidReceipt = errors.New("invalid receipt")
 
+type AgentMetadata struct {
+	Name       string   `json:"name"`
+	Version    string   `json:"version,omitempty"`
+	Model      string   `json:"model,omitempty"`
+	MCPServers []string `json:"mcp_servers,omitempty"`
+}
+
 type Session struct {
 	SpecVersion    string          `json:"spec_version"`
 	SessionID      string          `json:"session_id"`
@@ -26,6 +33,7 @@ type Session struct {
 	BaseGitCommit  string          `json:"base_git_commit"`
 	InitialFSHash  string          `json:"initial_fs_hash"`
 	PrivateKeyPath string          `json:"private_key_path"`
+	Agent          AgentMetadata   `json:"agent"`
 	Steps          []ExecutionStep `json:"steps"`
 }
 
@@ -118,7 +126,7 @@ func ValidateStep(step ExecutionStep) error {
 		return fmt.Errorf("%w: invalid execution step", ErrInvalidReceipt)
 	}
 	if step.Kind == StepCommand {
-		if step.ExitCode == nil || step.PreFSHash == "" || step.PostFSHash == "" {
+		if step.PreFSHash == "" || step.PostFSHash == "" {
 			return fmt.Errorf("%w: incomplete command step", ErrInvalidReceipt)
 		}
 	} else if step.Kind == StepMCP {
